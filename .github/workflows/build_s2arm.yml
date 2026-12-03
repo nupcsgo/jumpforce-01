@@ -1,0 +1,558 @@
+name: S2Arm iOS Port Builder (GitHub Actions)
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_mode:
+        description: "Chế độ xuất (universal = .s2arm + .img + S2Arm.ipa, standalone = IPA lẻ)"
+        type: choice
+        options:
+          - universal
+          - standalone
+        default: standalone
+      s2arm_version:
+        description: "Phiên bản S2Arm (để 'latest' hoặc nhập tag cụ thể, ví dụ v0.6.10)"
+        required: false
+        default: "latest"
+      use_update:
+        description: "Tải thêm Update từ secret UPDATE_URL"
+        type: boolean
+        default: true
+      use_dlc:
+        description: "Tải thêm DLC từ secret DLC_URL"
+        type: boolean
+        default: false
+      keep_ipa_shell:
+        description: "Đính kèm S2Arm.ipa chính chủ lên Gofile (khi chọn universal)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Free Up macOS Runner Disk Space
+        run: |
+          echo "=== Disk space before cleanup ==="
+          df -h /
+          ACTIVE_XCODE="$(xcode-select -p 2>/dev/null | sed -E 's|^(/Applications/[^/]+\.app).*|\1|' || true)"
+          echo "Active Xcode: ${ACTIVE_XCODE:-unknown}"
+          for app in /Applications/Xcode*.app; do
+            if [ -d "$app" ] && [ "$app" != "$ACTIVE_XCODE" ]; then
+              sudo rm -rf "$app" 2>/dev/null || true
+            fi
+          done
+          xcrun simctl delete unavailable 2>/dev/null || true
+          xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* 2>/dev/null || true
+          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android /Library/Java/JavaVirtualMachines 2>/dev/null || true
+          sudo rm -rf /Users/runner/.rustup /Users/runner/.cargo /Users/runner/.gradle /Users/runner/.m2 /Users/runner/.npm 2>/dev/null || true
+          rm -rf ~/Library/Caches/* ~/Library/Developer/Xcode/DerivedData /tmp/*.dmg 2>/dev/null || true
+          echo "=== Disk space after cleanup ==="
+          df -h /
+
+      - name: Setup .NET 10 SDK (arm64)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Tools & Verify Metal Toolchain
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install jq p7zip unar
+          brew cleanup --prune=all || true
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || true
+            sleep 3
+          fi
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            DMG="$(find /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain -name "*.dmg" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$DMG" ]; then
+              mkdir -p /tmp/metal_mnt
+              hdiutil attach -nobrowse -readonly "$DMG" -mountpoint /tmp/metal_mnt
+              TC="$(find /tmp/metal_mnt -maxdepth 3 -name "Metal.xctoolchain" -type d | head -n 1 || true)"
+              if [ -n "$TC" ]; then
+                sudo mkdir -p /Library/Developer/Toolchains
+                sudo rm -rf /Library/Developer/Toolchains/Metal.xctoolchain
+                sudo cp -R "$TC" /Library/Developer/Toolchains/Metal.xctoolchain
+              fi
+              hdiutil detach /tmp/metal_mnt || true
+            fi
+            sudo xcodebuild -runFirstLaunch || true
+          fi
+          xcrun -sdk macosx metal --version || true
+          dotnet --list-sdks || true
+
+      - name: Download & Extract Official S2Arm Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          S2ARM_VERSION: ${{ inputs.s2arm_version }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
+          KEEP_IPA_SHELL: ${{ inputs.keep_ipa_shell }}
+        run: |
+          set -euo pipefail
+          mkdir -p out_s2arm
+          if [ -z "$S2ARM_VERSION" ] || [ "$S2ARM_VERSION" = "latest" ]; then
+            API_URL="https://api.github.com/repos/jhaizhou-ops/S2Arm/releases/latest"
+            FALLBACK_DMG="https://github.com/jhaizhou-ops/S2Arm/releases/latest/download/S2Arm-mac-arm64.dmg"
+            FALLBACK_IPA="https://github.com/jhaizhou-ops/S2Arm/releases/latest/download/S2Arm.ipa"
+            TAG_NAME="latest"
+          else
+            API_URL="https://api.github.com/repos/jhaizhou-ops/S2Arm/releases/tags/${S2ARM_VERSION}"
+            FALLBACK_DMG="https://github.com/jhaizhou-ops/S2Arm/releases/download/${S2ARM_VERSION}/S2Arm-mac-arm64.dmg"
+            FALLBACK_IPA="https://github.com/jhaizhou-ops/S2Arm/releases/download/${S2ARM_VERSION}/S2Arm.ipa"
+            TAG_NAME="$S2ARM_VERSION"
+          fi
+          echo "Fetching release info from: $API_URL"
+          REL_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API_URL" 2>/dev/null || true)"
+          if [ -n "$REL_JSON" ] && echo "$REL_JSON" | jq -e '.assets' >/dev/null 2>&1; then
+            TAG_NAME="$(echo "$REL_JSON" | jq -r '.tag_name')"
+            DMG_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | test("mac.*arm64.*\\.dmg$"; "i")) | .browser_download_url' | head -n 1)"
+            IPA_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "S2Arm.ipa") | .browser_download_url' | head -n 1)"
+          else
+            echo "GitHub API unavailable/rate-limited -> using direct release download URLs"
+            DMG_URL="$FALLBACK_DMG"
+            IPA_URL="$FALLBACK_IPA"
+          fi
+          echo "Release tag: $TAG_NAME"
+          echo "DMG URL: $DMG_URL"
+          echo "IPA URL: ${IPA_URL:-none}"
+          test -n "$DMG_URL"
+
+          curl -fSL --retry 3 -o S2Arm-mac-arm64.dmg "$DMG_URL"
+          if [ "$EXPORT_MODE" = "universal" ] && [ "$KEEP_IPA_SHELL" = "true" ] && [ -n "${IPA_URL:-}" ]; then
+            curl -fSL --retry 3 -o "out_s2arm/S2Arm_${TAG_NAME}.ipa" "$IPA_URL"
+          fi
+
+          mkdir -p /tmp/s2arm_mnt
+          hdiutil attach -nobrowse -readonly S2Arm-mac-arm64.dmg -mountpoint /tmp/s2arm_mnt
+          APP_SRC="$(find /tmp/s2arm_mnt -maxdepth 2 -name "*.app" -type d | head -n 1)"
+          test -n "$APP_SRC"
+          cp -R "$APP_SRC" "$PWD/S2Arm.app"
+          hdiutil detach /tmp/s2arm_mnt || true
+          rm -f S2Arm-mac-arm64.dmg
+          xattr -dr com.apple.quarantine "$PWD/S2Arm.app" 2>/dev/null || true
+
+      - name: Download Game, Update, DLC & Keys
+        env:
+          GAME_URL: ${{ secrets.GAME_URL }}
+          UPDATE_URL: ${{ secrets.UPDATE_URL }}
+          DLC_URL: ${{ secrets.DLC_URL }}
+          KEYS_URL: ${{ secrets.KEYS_URL }}
+          USE_UPDATE: ${{ inputs.use_update }}
+          USE_DLC: ${{ inputs.use_dlc }}
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --no-cache-dir --upgrade pip
+          pip install --no-cache-dir gdown requests
+
+          test -n "$GAME_URL"
+          test -n "$KEYS_URL"
+          if [ "$USE_UPDATE" = "true" ]; then test -n "$UPDATE_URL"; fi
+          if [ "$USE_DLC" = "true" ]; then test -n "$DLC_URL"; fi
+
+          mkdir -p game_files keys_dir
+          curl -fsSL https://raw.githubusercontent.com/ltsdw/gofile-downloader/main/gofile-downloader.py -o gofile-downloader.py
+
+          download_any() {
+            local url="$1"
+            local out_dir="$2"
+            local flatten="${3:-true}"
+            if [[ "$url" == *"gofile.io"* ]]; then
+              GF_DOWNLOAD_DIR="$out_dir" python3 gofile-downloader.py "$url"
+            elif [[ "$url" == *"drive.google.com"* ]] || [[ "$url" == *"drive.usercontent.google.com"* ]]; then
+              if [[ "$url" == *"/folders/"* ]]; then
+                (cd "$out_dir" && gdown --folder "$url")
+              else
+                local fid
+                fid="$(echo "$url" | sed -nE 's/.*\/d\/([^\/?]+).*/\1/p; s/.*[?&]id=([^&]+).*/\1/p' | head -n 1)"
+                if [ -n "$fid" ]; then
+                  (cd "$out_dir" && gdown "https://drive.google.com/uc?id=${fid}")
+                else
+                  (cd "$out_dir" && gdown "$url")
+                fi
+              fi
+            else
+              (cd "$out_dir" && curl -fSL -O -J "$url")
+            fi
+            if [ "$flatten" = "true" ]; then
+              find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir"/ \;
+              find "$out_dir" -mindepth 1 -type d -empty -delete
+            fi
+          }
+
+          extract_archive() {
+            local arc="$1"
+            local dst="$2"
+            local lower
+            lower="$(echo "$arc" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$lower" == *.rar ]] && command -v unar >/dev/null 2>&1; then
+              unar -f -q -o "$dst" "$arc"
+            else
+              7z x -y "$arc" -o"$dst" >/dev/null || unar -f -q -o "$dst" "$arc"
+            fi
+            rm -f "$arc"
+          }
+
+          download_any "$KEYS_URL" "keys_dir" "true"
+          download_any "$GAME_URL" "game_files" "true"
+          if [ "$USE_UPDATE" = "true" ] && [ -n "$UPDATE_URL" ]; then
+            download_any "$UPDATE_URL" "game_files" "true"
+          fi
+
+          while IFS= read -r -d '' arc; do
+            extract_archive "$arc" "game_files"
+          done < <(find game_files -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) -print0)
+          find game_files -mindepth 2 -type f -exec mv -f {} game_files/ \;
+          find game_files -mindepth 1 -type d -empty -delete
+
+          if [ "$USE_DLC" = "true" ] && [ -n "$DLC_URL" ]; then
+            mkdir -p dlc_raw
+            download_any "$DLC_URL" "dlc_raw" "false"
+            while IFS= read -r -d '' arc; do
+              extract_archive "$arc" "dlc_raw"
+            done < <(find dlc_raw -maxdepth 3 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) -print0)
+            find dlc_raw -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -exec mv -f {} game_files/ \;
+            rm -rf dlc_raw
+          fi
+
+          echo "=== Downloaded keys_dir ==="
+          ls -lh keys_dir
+          echo "=== Downloaded game_files ==="
+          ls -lh game_files
+
+          GAME_COUNT="$(find game_files -maxdepth 1 -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) | wc -l | tr -d ' ')"
+          if [ "$GAME_COUNT" -eq 0 ]; then
+            echo "::error::Không tìm thấy file game (.nsp/.xci/.nsz/.xcz) hợp lệ nào trong game_files!"
+            exit 1
+          fi
+
+      - name: Run S2Arm Headless Pack & Export
+        env:
+          EXPORT_MODE: ${{ inputs.export_mode }}
+        run: |
+          set -euo pipefail
+          export ROOT="$PWD"
+          PROD_KEYS="$(find "$ROOT/keys_dir" -type f -iname "*prod.keys*" | head -n 1 || true)"
+          if [ -z "$PROD_KEYS" ]; then
+            PROD_KEYS="$(find "$ROOT/keys_dir" -type f -iname "*.keys" | head -n 1 || true)"
+          fi
+          test -n "$PROD_KEYS"
+          export PROD_KEYS
+
+          JOBS_MAIN="$(find "$ROOT/S2Arm.app/Contents" -type f -path "*/pack/jobs/main.py" 2>/dev/null | head -n 1 || true)"
+          test -n "$JOBS_MAIN"
+          ENGINE_DIR="$(dirname "$(dirname "$(dirname "$JOBS_MAIN")")")"
+          RES_DIR="$ROOT/S2Arm.app/Contents/Resources"
+          RUNTIME_DIR="$(find "$RES_DIR" -maxdepth 2 -type d -iname "Runtime" 2>/dev/null | head -n 1 || true)"
+          DEV_DIR="$(xcode-select -p 2>/dev/null || echo "/Applications/Xcode.app/Contents/Developer")"
+
+          # Tìm Python tích hợp sẵn trong S2Arm.app (kể cả symlink python3 / python3.12)
+          S2A_PY="$(find "$ROOT/S2Arm.app/Contents" \( -type f -o -type l \) \( -name "python3" -o -name "python3.12" -o -name "python3.13" \) -perm +111 2>/dev/null | head -n 1 || true)"
+          if [ -z "$S2A_PY" ] || ! "$S2A_PY" -c "import PIL, fontTools" >/dev/null 2>&1; then
+            echo "Preparing dedicated .s2a_venv with S2Arm runtime requirements..."
+            python3 -m venv "$ROOT/.s2a_venv"
+            S2A_PY="$ROOT/.s2a_venv/bin/python3"
+            "$S2A_PY" -m pip install --no-cache-dir --upgrade pip
+            REQ_RT="$(find "$ROOT/S2Arm.app/Contents" -type f -name "requirements-runtime.txt" 2>/dev/null | head -n 1 || true)"
+            REQ_FN="$(find "$ROOT/S2Arm.app/Contents" -type f -path "*/pack/fonts/requirements.txt" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$REQ_RT" ]; then "$S2A_PY" -m pip install --no-cache-dir -r "$REQ_RT"; fi
+            if [ -n "$REQ_FN" ]; then "$S2A_PY" -m pip install --no-cache-dir -r "$REQ_FN"; fi
+            if [ -z "$REQ_RT" ]; then
+              "$S2A_PY" -m pip install --no-cache-dir requests lz4 "capstone>=5,<6" fonttools pycryptodome zstandard pillow
+            fi
+          fi
+          export S2A_PYTHON="$S2A_PY"
+
+          echo "S2A_PYTHON: $S2A_PY"
+          echo "Engine dir: $ENGINE_DIR"
+          echo "Resources dir: $RES_DIR"
+          echo "Runtime dir: ${RUNTIME_DIR:-none}"
+          echo "Developer dir: $DEV_DIR"
+
+          mkdir -p "$ROOT/s2arm_lib" "$ROOT/s2arm_data" "$ROOT/s2arm_export"
+          export S2A_PY S2A_PYTHON ENGINE_DIR RES_DIR RUNTIME_DIR DEV_DIR JOBS_MAIN
+
+          "$S2A_PY" - <<'PY'
+          import ast, json, os, re, shutil, subprocess, sys, uuid
+          from pathlib import Path
+
+          root = Path(os.environ["ROOT"])
+          engine_dir = Path(os.environ["ENGINE_DIR"])
+          res_dir = Path(os.environ["RES_DIR"])
+          runtime_dir = os.environ.get("RUNTIME_DIR") or ""
+          dev_dir = os.environ["DEV_DIR"]
+          jobs_main = Path(os.environ["JOBS_MAIN"])
+          jobs_dir = jobs_main.parent
+          export_mode = os.environ["EXPORT_MODE"]
+          prod_keys = Path(os.environ["PROD_KEYS"])
+          lib_dir = root / "s2arm_lib"
+          data_dir = root / "s2arm_data"
+          export_dir = root / "s2arm_export"
+          game_files = sorted(
+              p for p in (root / "game_files").iterdir()
+              if p.is_file() and p.suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz")
+          )
+
+          schema_val = 1
+          shell_dir = next((str(p) for p in res_dir.rglob("*") if p.is_dir() and p.name.lower() in ("shell", "ios-shell", "iosshell")), "")
+          fonts_dir = next((str(p) for p in res_dir.rglob("*") if p.is_dir() and p.name.lower() == "fonts"), "")
+          print(f"Detected shell_dir={shell_dir or 'none'}, fonts_dir={fonts_dir or 'none'}", flush=True)
+
+          library_id = None
+
+          def make_env():
+              env = os.environ.copy()
+              env["PYTHONPATH"] = str(engine_dir)
+              env["PYTHONUTF8"] = "1"
+              env["S2A_BANNER_FETCH"] = "0"
+              env["S2A_PYTHON"] = os.environ["S2A_PYTHON"]
+              if runtime_dir:
+                  bin_dir = str(Path(runtime_dir) / "bin")
+                  if os.path.isdir(bin_dir):
+                      env["PATH"] = bin_dir + ":" + env.get("PATH", "")
+              return env
+
+          def run_job(operation, extra, tag, stream=False):
+              task_id = f"ci-{tag}-{uuid.uuid4().hex[:8]}"
+              payload = {
+                  "schema": schema_val,
+                  "taskId": task_id,
+                  "operation": operation,
+                  "privateRoot": str(data_dir),
+                  "library": str(lib_dir),
+                  "engineDir": str(engine_dir),
+                  "engineBundle": str(engine_dir),
+                  "resources": str(res_dir),
+                  "developerDir": dev_dir,
+              }
+              if library_id:
+                  payload["libraryId"] = library_id
+              if fonts_dir:
+                  payload["fontsDir"] = fonts_dir
+              if shell_dir:
+                  payload["shellDir"] = shell_dir
+              payload.update(extra)
+
+              req_path = root / f"req_{tag}.json"
+              req_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+              env = make_env()
+
+              print(f"\n=== Running S2Arm job [{tag}] (operation={operation}, taskId={task_id}) ===", flush=True)
+              last_result = {}
+              if stream:
+                  proc = subprocess.Popen(
+                      [sys.executable, str(jobs_main), "run", "--request", str(req_path)],
+                      env=env,
+                      text=True,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                  )
+                  last_stage = None
+                  for line in proc.stdout:
+                      s = line.strip()
+                      if not s:
+                          continue
+                      if s.startswith("{") and s.endswith("}"):
+                          try:
+                              ev = json.loads(s)
+                              if ev.get("type") == "result":
+                                  last_result = ev
+                                  print(s[:1600], flush=True)
+                              elif ev.get("stage") != last_stage or ev.get("type") in ("stage", "error"):
+                                  last_stage = ev.get("stage")
+                                  pct = ev.get("overall")
+                                  pct_s = f"{pct*100:.1f}%" if isinstance(pct, (int, float)) else ""
+                                  print(f"  [{tag}] {ev.get('stage')} {pct_s} {ev.get('message','')}", flush=True)
+                          except Exception:
+                              print(s[:400], flush=True)
+                      else:
+                          print(s[:400], flush=True)
+                  rc = proc.wait()
+              else:
+                  proc = subprocess.run(
+                      [sys.executable, str(jobs_main), "run", "--request", str(req_path)],
+                      env=env,
+                      text=True,
+                      capture_output=True,
+                  )
+                  rc = proc.returncode
+                  for s in (proc.stdout or "").splitlines():
+                      if s.strip().startswith("{"):
+                          try:
+                              ev = json.loads(s)
+                              if ev.get("type") == "result":
+                                  last_result = ev
+                          except Exception:
+                              pass
+                  if proc.stdout:
+                      print(proc.stdout[-3000:], flush=True)
+                  if proc.stderr:
+                      print(proc.stderr[-3000:], file=sys.stderr, flush=True)
+
+              print(f"[{tag}] rc={rc}, state={last_result.get('state')}", flush=True)
+              if rc != 0:
+                  for jf in sorted(data_dir.rglob(f"*{task_id}*"))[:3]:
+                      if jf.is_file() and jf.suffix in (".log", ".json"):
+                          print(f"--- {jf.name} ---", flush=True)
+                          print(jf.read_text(encoding="utf-8", errors="ignore")[-2500:], flush=True)
+              return rc, last_result, req_path
+
+          # Step 1: Setup library and capture libraryId
+          rc, res, _ = run_job("setup", {"path": str(lib_dir)}, "setup")
+          if rc != 0:
+              sys.exit(rc)
+          library_id = (res.get("result") or {}).get("libraryId")
+          print(f"Captured libraryId: {library_id}", flush=True)
+          if not library_id:
+              sys.exit(1)
+
+          # Step 2: Import prod.keys
+          rc, _, _ = run_job("keys", {"path": str(prod_keys), "paths": [str(prod_keys)]}, "keys")
+          if rc != 0:
+              sys.exit(rc)
+
+          # Step 3: Import game files
+          rc, imp_res, _ = run_job("import", {
+              "paths": [str(p) for p in game_files],
+              "partialResults": True,
+          }, "import", stream=True)
+          if rc != 0:
+              sys.exit(rc)
+
+          # Discover imported gameId (Title ID)
+          tid = None
+          for blob in [json.dumps(imp_res)] + [
+              p.read_text(encoding="utf-8", errors="ignore")
+              for p in (list(lib_dir.rglob("*.json")) + list(data_dir.rglob("*.json")))
+          ]:
+              m = re.search(r'"(0100[0-9A-Fa-f]{12}|0400[0-9A-Fa-f]{12})"', blob)
+              if m:
+                  tid = m.group(1).upper()
+                  print(f"Detected gameId: {tid}", flush=True)
+                  break
+          if not tid:
+              print("::error::Không tìm thấy gameId sau khi import!")
+              sys.exit(1)
+
+          # Step 4: Build iOS kit + RomFS pack (KHÔNG truyền target là string vì target là dict GPU thiết bị)
+          rc, ipa_res, ipa_req_path = run_job("ipa", {
+              "gameId": tid,
+              "platform": "ios",
+              "installAfter": False,
+          }, "ipa", stream=True)
+          if rc != 0:
+              sys.exit(rc)
+
+          # Step 5: Assemble standalone .ipa OR export .s2arm package from built kit/pack
+          sys.path.insert(0, str(jobs_dir))
+          sys.path.insert(0, str(engine_dir))
+          import core as s2core
+          import ipa as s2ipa
+
+          ctx_req = json.loads(ipa_req_path.read_text(encoding="utf-8"))
+          ctx = s2core.Context(ctx_req)
+
+          if export_mode == "standalone":
+              dest_ipa = export_dir / f"{tid}_standalone.ipa"
+              print(f"\n=== Assembling Standalone IPA -> {dest_ipa} ===", flush=True)
+              try:
+                  s2ipa.assemble(ctx, tid, dest=dest_ipa, standalone=True)
+              except Exception as e:
+                  print(f"[assemble error] {e}", flush=True)
+                  import traceback; traceback.print_exc()
+                  sys.exit(1)
+          else:
+              print("\n=== Exporting Universal .s2arm package ===", flush=True)
+              try:
+                  import program_pack as s2pp
+                  print("program_pack functions:", [n for n in dir(s2pp) if not n.startswith("_")], flush=True)
+                  # Try common export entry points in program_pack
+                  exported = False
+                  for fn_name in ("export_game", "export", "pack_game", "build", "write_package", "make"):
+                      fn = getattr(s2pp, fn_name, None)
+                      if callable(fn):
+                          print(f"Trying program_pack.{fn_name}...", flush=True)
+                          try:
+                              fn(ctx, tid, export_dir)
+                              exported = True
+                              break
+                          except TypeError:
+                              try:
+                                  fn(ctx, tid)
+                                  exported = True
+                                  break
+                              except Exception as e2:
+                                  print(f"  {fn_name} failed: {e2}", flush=True)
+                  if not exported:
+                      print("::warning::Chưa khớp hàm program_pack, vẫn thu thập file .img/.s2arm có sẵn.")
+              except Exception as e:
+                  print(f"[program_pack error] {e}", flush=True)
+
+          # Collect outputs (.s2arm, .img, .ipa)
+          out_dir = root / "out_s2arm"
+          found = 0
+          for search_root in (export_dir, lib_dir):
+              for f in search_root.rglob("*"):
+                  if f.is_file() and f.suffix.lower() in (".s2arm", ".img", ".ipa"):
+                      dst_name = f.name
+                      if dst_name.lower() == "game.img":
+                          dst_name = f"{tid}_game.img"
+                      dst = out_dir / dst_name
+                      if not dst.exists():
+                          shutil.copy2(f, dst)
+                          found += 1
+                          print(f"Collected output: {f} -> {dst} ({f.stat().st_size / (1024*1024):.1f} MB)", flush=True)
+          if found == 0:
+              print("::error::Build xong nhưng chưa thấy file .s2arm / .img / .ipa!")
+              for sr in (export_dir, lib_dir):
+                  for f in sorted(sr.rglob("*"))[:100]:
+                      print(" ", f)
+              sys.exit(1)
+          PY
+
+      - name: Upload Outputs to Gofile
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
+        run: |
+          set -euo pipefail
+          export ROOT="$PWD"
+          rm -rf "$ROOT/game_files" "$ROOT/s2arm_lib" "$ROOT/s2arm_data" "$ROOT/s2arm_export" "$ROOT/S2Arm.app"
+
+          gf_upload() {
+            local file="$1"
+            local endpoint="$2"
+            if [ -n "${GOFILE_TOKEN:-}" ]; then
+              curl -s --retry 3 --retry-delay 5 --max-time 5400 -H "Authorization: Bearer ${GOFILE_TOKEN}" -F "file=@${file}" "$endpoint" || true
+            else
+              curl -s --retry 3 --retry-delay 5 --max-time 5400 -F "file=@${file}" "$endpoint" || true
+            fi
+          }
+
+          SERVERS="$(curl -s --retry 3 https://api.gofile.io/servers | jq -r '.data.servers[].name' | head -n 3 || true)"
+          echo "## S2Arm Download Links ($EXPORT_MODE)" >> "$GITHUB_STEP_SUMMARY"
+          for f in "$ROOT/out_s2arm"/*; do
+            if [ -f "$f" ]; then
+              LINK=""
+              RESP="$(gf_upload "$f" "https://upload.gofile.io/uploadfile")"
+              LINK="$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)"
+              if [ -z "$LINK" ]; then
+                for srv in $SERVERS; do
+                  RESP="$(gf_upload "$f" "https://${srv}.gofile.io/contents/uploadfile")"
+                  CAND="$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)"
+                  if [ -n "$CAND" ]; then LINK="$CAND"; break; fi
+                done
+              fi
+              FSIZE="$(ls -lh "$f" | awk '{print $5}')"
+              echo "- **$(basename "$f")** (${FSIZE}): ${LINK:-upload_failed}" >> "$GITHUB_STEP_SUMMARY"
+              echo "Uploaded $(basename "$f") (${FSIZE}) -> ${LINK:-upload_failed}"
+            fi
+          done
